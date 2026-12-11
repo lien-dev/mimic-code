@@ -14,6 +14,18 @@ wget -r -N -c -np --user <USERNAME> --ask-password https://physionet.org/files/m
 mv physionet.org/files/mimic-iv-ed mimiciv && rmdir physionet.org/files && rm physionet.org/robots.txt && rmdir physionet.org
 # if mimiciv not exists
 # createdb mimiciv
+PGDATABASE=mimiciv mimic-iv-ed/buildmimic/postgres/build_mimic_ed.sh mimiciv/2.2
+```
+
+`build_mimic_ed.sh` creates the schema, loads the data, adds the constraints and
+indexes, gathers planner statistics, and checks the row counts, printing the time
+taken by each. It is safe to re-run: completed steps are kept in the
+`mimiciv_ed_build_progress` table and skipped. The first run drops any existing
+`mimiciv_ed` schema.
+
+## Running the steps individually
+
+```sh
 psql -d mimiciv -f mimic-iv-ed/buildmimic/postgres/create.sql
 psql -d mimiciv -v ON_ERROR_STOP=1 -v mimic_data_dir=mimiciv/2.2/ed -f mimic-iv-ed/buildmimic/postgres/load_gz.sql
 ```

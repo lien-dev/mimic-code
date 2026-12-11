@@ -9,7 +9,7 @@
 ARG PG_VERSION=16
 FROM postgres:${PG_VERSION}
 
-COPY buildmimic/postgres/*.sql buildmimic/postgres/build_mimic.sh /mimic/buildmimic/postgres/
+COPY buildmimic/postgres/*.sql buildmimic/postgres/build_mimic.sh buildmimic/postgres/build_common.sh /mimic/buildmimic/postgres/
 COPY concepts_postgres/ /mimic/concepts_postgres/
 
 # Replaces the postgres image's own entrypoint: this container is a psql client,

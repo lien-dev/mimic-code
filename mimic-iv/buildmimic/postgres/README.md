@@ -24,11 +24,13 @@ PGDATABASE=mimiciv mimic-iv/buildmimic/postgres/build_mimic.sh mimiciv/3.1
 ```
 
 `build_mimic.sh` creates the schema, loads the data, adds constraints/indexes,
+gathers planner statistics,
 and optionally (default true) derives the [concepts](../../concepts_postgres).
+The time taken by each is printed as it goes.
 
 Compressed (`.csv.gz`) and uncompressed (`.csv`) data are both
 detected, and the connection is taken from the standard `PG*` environment
-variables.
+variables. Pass `-U <user>` to connect as a particular user.
 
 It is safe to re-run. Each step is recorded once it completes, and the load
 skips tables that already hold rows, so an interrupted build resumes rather than

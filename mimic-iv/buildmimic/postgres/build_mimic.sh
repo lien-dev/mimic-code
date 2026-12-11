@@ -1,9 +1,12 @@
 #!/bin/bash
 # Build MIMIC-IV in PostgreSQL: create the schema, load the data, add the
-# constraints and indexes, then derive the concepts.
+# constraints and indexes, gather planner statistics, then derive the concepts.
 #
 # Usage:
-#   ./build_mimic.sh <mimic_data_dir>
+#   ./build_mimic.sh [-U <user>] <mimic_data_dir>
+#
+# -U, --user is the PostgreSQL user to connect as. The default is that of psql:
+# PGUSER if set, otherwise your operating system user.
 #
 # <mimic_data_dir> is the directory holding the hosp/ and icu/ subfolders.
 # Compressed (.csv.gz) and uncompressed (.csv) data are both supported.
@@ -12,6 +15,8 @@
 # interrupted build will resume where it stopped.
 #
 # Environment:
+#   PGUSER               PostgreSQL user to connect as, if -U is not given
+#   PGPASSWORD           its password; asked once if neither this nor .pgpass gives it
 #   MIMIC_DATA_DIR       used when <mimic_data_dir> is not given
 #   MIMIC_MAKE_CONCEPTS  derive the concepts into mimiciv_derived (default true)
 #   MIMIC_VALIDATE       check tables against expected row counts (default true)
@@ -20,113 +25,42 @@ set -euo pipefail
 SCRIPT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 readonly SCRIPT_DIR
 readonly CONCEPTS_DIR="${SCRIPT_DIR}/../../concepts_postgres"
+# shellcheck disable=SC2034  # used by build_common.sh
 readonly PROGRESS_TABLE=public.mimiciv_build_progress
 
-# load.sql and load_gz.sql set this for their session; the load is run statement
-# by statement here, so set it for every connection instead.
-export PGCLIENTENCODING=UTF8
-
 DATA_DIR=""
-LOADER=""
 
-psql_run() { psql -v ON_ERROR_STOP=1 --quiet "$@"; }
-psql_val() { psql -v ON_ERROR_STOP=1 -Atq -c "$1"; }
-
-# Lowercase string before checking value
-is_true() { [ "$(printf '%s' "$1" | tr '[:upper:]' '[:lower:]')" = "true" ]; }
+# shellcheck source=build_common.sh
+source "${SCRIPT_DIR}/build_common.sh"
 
 usage() {
-    echo "Usage: $(basename "$0") <mimic_data_dir>" >&2
+    echo "Usage: $(basename "$0") [-U <user>] <mimic_data_dir>" >&2
     echo "       the directory containing the hosp/ and icu/ subfolders" >&2
 }
 
-# Completed steps are recorded in a table located on the public schema.
-step_done() {
-    [ "$(psql_val "SELECT EXISTS (SELECT 1 FROM ${PROGRESS_TABLE} WHERE step = '$1')")" = "t" ]
-}
-
-run_step() {
-    local step=$1
-    shift
-    if step_done "${step}"; then
-        echo "== ${step}: already done, skipping"
-        return
-    fi
-    echo "== ${step}: starting"
-    "$@"
-    psql_run -c "INSERT INTO ${PROGRESS_TABLE} (step) VALUES ('${step}') ON CONFLICT DO NOTHING"
-    echo "== ${step}: done"
-}
-
-create_schema() {
-    psql_run -f "${SCRIPT_DIR}/create.sql"
-}
-
-# To reduce redundancy, this script reads the \COPY statements to determine
-# the tables to build, and builds them in order.
-parse_copy_statements() {
-    awk -F' ' '
-        /^\\cd / {
-            dir = $2
-            if (dir ~ /^:/) { cur = "" }                 # \cd :mimic_data_dir
-            else { sub(/^\.\.\//, "", dir); cur = dir }  # \cd hosp, \cd ../icu
-            next
-        }
-        /^\\COPY / { print cur "\t" $2 "\t" $0 }
-    ' "${SCRIPT_DIR}/${LOADER}"
-}
-
-# A \COPY is a single statement, so a table is either fully loaded or empty.
-# Even a single row indicates completion of the data load.
-table_has_rows() {
-    [ "$(psql_val "SELECT EXISTS (SELECT 1 FROM $1 LIMIT 1)")" = "t" ]
-}
-
-load_data() {
-    local subdir table statement
-    while IFS=$'\t' read -r subdir table statement; do
-        if table_has_rows "${table}"; then
-            echo "   ${table}: already loaded, skipping"
-            continue
-        fi
-        echo "   ${table}: loading"
-        (cd "${DATA_DIR}/${subdir}" && printf '%s\n' "${statement}" | psql_run)
-    done < <(parse_copy_statements)
-}
-
-add_constraints() {
-    psql_run -f "${SCRIPT_DIR}/constraint.sql"
-}
-
-build_indexes() {
-    psql_run -f "${SCRIPT_DIR}/index.sql"
-}
-
+# postgres-make-concepts.sql sets the search path and then pulls in the
+# individual concepts with \i. Run each of them separately in order to time it.
 make_concepts() {
-    # postgres-make-concepts.sql pulls in the individual concepts with \i, which
-    # resolves relative to the working directory rather than to the script.
-    cd "${CONCEPTS_DIR}"
-    psql_run -f postgres-make-concepts.sql
+    local main_file="${CONCEPTS_DIR}/postgres-make-concepts.sql" search_path files file
+    search_path=$(tr -d '\r' < "${main_file}" | grep '^SET search_path')
+    files=$(tr -d '\r' < "${main_file}" | sed -n 's/^\\i //p')
+    if [ -z "${files}" ]; then
+        echo "ERROR: no concepts found in ${main_file}." >&2
+        return 1
+    fi
+    while read -r file; do
+        run_timed "${file}" psql_run -c "${search_path}" -f "${CONCEPTS_DIR}/${file}"
+    done <<< "${files}"
 }
 
 validate() {
-    # default validate the full DB
-    local script=validate.sql
-
     # The demo is a 100 patient subset of MIMIC-IV, so it has its own set of
     # expected row counts.
     if [ "$(psql_val 'SELECT count(*) FROM mimiciv_hosp.patients')" -eq 100 ]; then
         echo "   100 patients found, validating against the MIMIC-IV demo counts"
-        script=validate_demo.sql
-    fi
-
-    local output
-    output=$(psql -v ON_ERROR_STOP=1 -f "${SCRIPT_DIR}/${script}")
-    echo "${output}"
-
-    # Mismatches indicate (1) failure to load (zero rows) or (2) mismatch mimic version
-    if echo "${output}" | grep -q FAILED; then
-        echo "WARNING: some tables do not have the expected number of rows." >&2
+        check_row_counts validate_demo.sql
+    else
+        check_row_counts validate.sql
     fi
 }
 
@@ -145,36 +79,17 @@ resolve_data_dir() {
     DATA_DIR=$(cd -- "${dir}" && pwd)
 }
 
-# Prefer the compressed data (the default distribution format).
-select_loader() {
-    if [ -n "$(find "${DATA_DIR}/hosp" -maxdepth 1 -name '*.csv.gz' -print -quit)" ]; then
-        LOADER=load_gz.sql
-    elif [ -n "$(find "${DATA_DIR}/hosp" -maxdepth 1 -name '*.csv' -print -quit)" ]; then
-        LOADER=load.sql
-    else
-        echo "ERROR: no .csv or .csv.gz files found in ${DATA_DIR}/hosp." >&2
-        exit 1
-    fi
-    echo "Loading from ${DATA_DIR} using ${LOADER}"
-}
-
 main() {
-    case "${1:-}" in
-        -h|--help) usage; exit 0 ;;
-    esac
-
-    resolve_data_dir "${1:-}"
-    select_loader
-
-    psql_run -c "CREATE TABLE IF NOT EXISTS ${PROGRESS_TABLE} (
-        step text PRIMARY KEY,
-        completed_at timestamptz NOT NULL DEFAULT now()
-    )"
+    parse_args "$@"
+    resolve_data_dir "${DATA_ARG}"
+    select_loader "${DATA_DIR}/hosp"
+    start_build
 
     run_step create create_schema
     run_step load load_data
     run_step constraint add_constraints
     run_step index build_indexes
+    run_step analyze analyze_tables mimiciv_hosp mimiciv_icu
 
     if is_true "${MIMIC_MAKE_CONCEPTS:-true}"; then
         run_step concepts make_concepts
@@ -182,13 +97,8 @@ main() {
         echo "== concepts: MIMIC_MAKE_CONCEPTS is not 'true', skipping"
     fi
 
-    if is_true "${MIMIC_VALIDATE:-true}"; then
-        run_step validate validate
-    else
-        echo "== validate: MIMIC_VALIDATE is not 'true', skipping"
-    fi
-
-    echo "MIMIC-IV build complete."
+    validate_step
+    finish_build MIMIC-IV
 }
 
 main "$@"

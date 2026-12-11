@@ -3,4 +3,5 @@
 *
 !buildmimic/postgres/*.sql
 !buildmimic/postgres/build_mimic.sh
+!buildmimic/postgres/build_common.sh
 !concepts_postgres/

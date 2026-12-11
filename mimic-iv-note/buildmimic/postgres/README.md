@@ -13,8 +13,19 @@ wget -r -N -c -np --user <USERNAME> --ask-password https://physionet.org/files/m
 mv physionet.org/files/mimic-iv-note mimic-iv && rmdir physionet.org/files && rm physionet.org/robots.txt && rmdir physionet.org
 # if mimiciv not exists
 # createdb mimiciv
-psql -d mimiciv -f mimic-iv-note/buildmimic/postgres/create.sql
-psql -d mimiciv -v ON_ERROR_STOP=1 -v mimic_data_dir=mimic-iv/2.2/note -f mimic-iv-note/buildmimic/postgres/load_gz.sql
+PGDATABASE=mimiciv mimic-iv-note/buildmimic/postgres/build_mimic_note.sh mimic-iv/2.2
 # if you want to remove raw data
 # rm mimic-iv/*.txt && rm mimic-iv/index.html && rm mimic-iv/2.2/note/*.gz && rm mimic-iv/2.2/note/index.html && rmdir mimic-iv/2.2/note && rmdir mimic-iv/2.2 && rmdir mimic-iv
+```
+
+`build_mimic_note.sh` creates the schema, loads the data, gathers planner
+statistics, and checks the row counts, printing the time taken by each. It is safe
+to re-run: completed steps are kept in the `mimiciv_note_build_progress` table and
+skipped. The first run drops any existing `mimiciv_note` schema.
+
+## Running the steps individually
+
+```sh
+psql -d mimiciv -f mimic-iv-note/buildmimic/postgres/create.sql
+psql -d mimiciv -v ON_ERROR_STOP=1 -v mimic_data_dir=mimic-iv/2.2/note -f mimic-iv-note/buildmimic/postgres/load_gz.sql
 ```
