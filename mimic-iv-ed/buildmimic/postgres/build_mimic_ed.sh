@@ -42,10 +42,14 @@ usage() {
 }
 
 validate() {
-    # The demo is a 100 patient subset of MIMIC-IV-ED, so it has its own set of
-    # expected row counts.
-    if [ "$(psql_val 'SELECT count(DISTINCT subject_id) FROM mimiciv_ed.edstays')" -le 100 ]; then
-        echo "   at most 100 patients found, validating against the MIMIC-IV-ED demo counts"
+    local patients
+    # Assigned on its own line, so that a failed query stops the build.
+    patients=$(psql_val 'SELECT count(DISTINCT subject_id) FROM mimiciv_ed.edstays')
+    # The demo holds the ED stays of the 100 patients in the MIMIC-IV demo; only
+    # 64 of them have one. It has its own set of expected row counts. No
+    # patients at all means the load failed, which the full counts will show.
+    if [ "${patients}" -gt 0 ] && [ "${patients}" -le 100 ]; then
+        echo "   ${patients} patients found, validating against the MIMIC-IV-ED demo counts"
         check_row_counts validate_demo.sql
     else
         check_row_counts validate.sql

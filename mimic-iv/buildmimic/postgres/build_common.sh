@@ -36,9 +36,17 @@ is_true() { [ "$(printf '%s' "$1" | tr '[:upper:]' '[:lower:]')" = "true" ]; }
 # Parse the command line, setting DATA_ARG to the data directory if given.
 # The sourcing script must define usage.
 parse_args() {
+    local end_of_options=false
     DATA_ARG=""
     while [ $# -gt 0 ]; do
+        # after --, every argument is a data directory, even one starting with -
+        if ${end_of_options}; then
+            set_data_arg "$1"
+            shift
+            continue
+        fi
         case "$1" in
+            --) end_of_options=true ;;
             -h|--help) usage; exit 0 ;;
             -U|--user)
                 if [ -z "${2:-}" ]; then
@@ -56,17 +64,19 @@ parse_args() {
                 usage
                 exit 1
                 ;;
-            *)
-                if [ -n "${DATA_ARG}" ]; then
-                    echo "ERROR: more than one data directory given." >&2
-                    usage
-                    exit 1
-                fi
-                DATA_ARG=$1
-                ;;
+            *) set_data_arg "$1" ;;
         esac
         shift
     done
+}
+
+set_data_arg() {
+    if [ -n "${DATA_ARG}" ]; then
+        echo "ERROR: more than one data directory given." >&2
+        usage
+        exit 1
+    fi
+    DATA_ARG=$1
 }
 
 # Seconds as hh:mm:ss
@@ -90,7 +100,7 @@ run_sql_file() {
 }
 
 print_statement_times() {
-    local line stmt="" label="" in_message=false
+    local line stmt="" lower label="" in_message=false
     while IFS= read -r line; do
         line=${line%$'\r'}
         if [[ ${line} =~ ^Time:\ ([0-9]+) ]]; then
@@ -123,19 +133,25 @@ print_statement_times() {
             done
             stmt=$(tr -s '[:space:]' ' ' <<< "${stmt}")
             stmt=${stmt# }
+            # SQL keywords may be in either case
+            shopt -s nocasematch
             case "${stmt}" in
                 SET\ * | DROP\ * | ALTER\ TABLE\ *\ DROP\ CONSTRAINT\ *) ;;
                 *)
-                    # drop the column lists and key definitions from the label
+                    # drop the column lists and key definitions from the label:
+                    # find where they start in a lowercase copy
                     stmt=${stmt% }
                     stmt=${stmt%;}
                     stmt=${stmt%% (*}
-                    stmt=${stmt%% PRIMARY KEY*}
-                    stmt=${stmt%% FOREIGN KEY*}
+                    lower=${stmt,,}
+                    lower=${lower%% primary key*}
+                    lower=${lower%% foreign key*}
+                    stmt=${stmt:0:${#lower}}
                     label=${stmt:0:80}
                     echo "   ${label}: starting"
                     ;;
             esac
+            shopt -u nocasematch
         fi
     done
 }
@@ -147,11 +163,14 @@ use_english_messages() {
     fi
 }
 
-# Convert text to UTF-8 if it is in the Windows code page instead.
+# Convert text to UTF-8 if it is in the Windows code page instead. Only on
+# Windows (Git Bash, Cygwin): elsewhere the text is already in the terminal's
+# encoding, so leave it alone.
 to_utf8() {
     local text code_page
     text=$(cat)
-    if ! iconv -f UTF-8 -t UTF-8 <<< "${text}" >/dev/null 2>&1; then
+    if [[ ${OSTYPE:-} == msys* || ${OSTYPE:-} == cygwin* ]] &&
+        ! iconv -f UTF-8 -t UTF-8 <<< "${text}" >/dev/null 2>&1; then
         code_page=$(reg.exe query 'HKLM\SYSTEM\CurrentControlSet\Control\Nls\CodePage' -v ACP 2>/dev/null |
             tr -d '\r' | awk '$1 == "ACP" { print $3 }') || true
         text=$(iconv -c -f "CP${code_page:-949}" -t UTF-8 <<< "${text}") || true
@@ -184,9 +203,20 @@ connect() {
 }
 
 # Connect, and create the table recording the completed steps.
+#
+# Since PostgreSQL 15 only the database owner and superusers may create objects
+# in the public schema, so check first, to say why the build cannot start.
+# (The table stays in public: the create step drops the module's own schema.)
 start_build() {
     connect
     use_english_messages
+    if ! psql_true "SELECT to_regclass('${PROGRESS_TABLE}') IS NOT NULL
+            OR has_schema_privilege('${PROGRESS_TABLE%%.*}', 'CREATE')"; then
+        echo "ERROR: ${PGUSER:-this user} may not create tables in the ${PROGRESS_TABLE%%.*} schema" \
+            "of database $(psql_val 'SELECT current_database()')." >&2
+        echo "   Run as the database owner or a superuser, for example with -U postgres." >&2
+        exit 1
+    fi
     psql_run -c "CREATE TABLE IF NOT EXISTS ${PROGRESS_TABLE} (
         step text PRIMARY KEY,
         completed_at timestamptz NOT NULL DEFAULT now()
@@ -307,6 +337,8 @@ check_row_counts() {
     # Fail, so that the step is not recorded as done and the next run checks again.
     if grep -q FAILED <<< "${output}"; then
         echo "ERROR: some tables do not have the expected number of rows." >&2
+        echo "   The expected counts are those of one release. If the counts are right" >&2
+        echo "   for the release you loaded, skip this check with MIMIC_VALIDATE=false." >&2
         return 1
     fi
 }

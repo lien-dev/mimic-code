@@ -42,7 +42,11 @@ usage() {
 # individual concepts with \i. Run each of them separately in order to time it.
 make_concepts() {
     local main_file="${CONCEPTS_DIR}/postgres-make-concepts.sql" search_path files file
-    search_path=$(tr -d '\r' < "${main_file}" | grep '^SET search_path')
+    search_path=$(tr -d '\r' < "${main_file}" | grep -i '^ *SET search_path') || search_path=""
+    if [ -z "${search_path}" ]; then
+        echo "ERROR: no SET search_path line found in ${main_file}." >&2
+        return 1
+    fi
     files=$(tr -d '\r' < "${main_file}" | sed -n 's/^\\i //p')
     if [ -z "${files}" ]; then
         echo "ERROR: no concepts found in ${main_file}." >&2
@@ -54,9 +58,12 @@ make_concepts() {
 }
 
 validate() {
+    local patients
+    # Assigned on its own line, so that a failed query stops the build.
+    patients=$(psql_val 'SELECT count(*) FROM mimiciv_hosp.patients')
     # The demo is a 100 patient subset of MIMIC-IV, so it has its own set of
     # expected row counts.
-    if [ "$(psql_val 'SELECT count(*) FROM mimiciv_hosp.patients')" -eq 100 ]; then
+    if [ "${patients}" -eq 100 ]; then
         echo "   100 patients found, validating against the MIMIC-IV demo counts"
         check_row_counts validate_demo.sql
     else
